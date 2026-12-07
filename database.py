@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS vehicle (
 
 def get_db():
     """Yield a database connection for one request."""
-    conn = sqlite3.connect(DB_PATH)
+    # FastAPI may open, use and close the connection on different worker threads.
+    # Each connection still serves only one request, so cross-thread use is safe.
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
