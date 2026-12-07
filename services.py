@@ -1,7 +1,7 @@
 import sqlite3
 from decimal import Decimal
 
-from models import Vehicle
+from models import Vehicle, VehicleQuery
 
 
 # --- Errors ---------------------------------------------------------------------------
@@ -28,6 +28,17 @@ COLUMNS = (
     "model_name", "model_year", "purchase_price_cents", "fuel_type",
 )
 
+# Listing: sortable fields (API name -> column) and optional filters.
+SORT_COLUMNS = {
+    "vin": "vin",
+    "manufacturer_name": "manufacturer_name",
+    "model_year": "model_year",
+    "horse_power": "horse_power",
+    "purchase_price": "purchase_price_cents",
+}
+TEXT_FILTERS = ("manufacturer_name", "model_name", "fuel_type")  # matched ignoring case
+NUMBER_FILTERS = ("model_year",)
+
 
 def _insert_sql(columns: tuple[str, ...]) -> str:
     """Build an INSERT with one named parameter per column."""
@@ -51,6 +62,23 @@ def _update_sql(columns: tuple[str, ...], key: str) -> str:
 def _delete_sql(key: str) -> str:
     """Build a DELETE for the row matching key."""
     return f"DELETE FROM vehicle WHERE {key} = :{key}"
+
+
+def _list_sql(columns: tuple[str, ...], order_by: str) -> str:
+    """Build a SELECT with optional filters, a sort order and paging.
+
+    Each filter is skipped when its parameter is NULL, so one statement
+    handles every combination of filters.
+    """
+    conditions = []
+    for c in TEXT_FILTERS:
+        conditions.append(f"(:{c} IS NULL OR {c} = :{c} COLLATE NOCASE)")
+    for c in NUMBER_FILTERS:
+        conditions.append(f"(:{c} IS NULL OR {c} = :{c})")
+    names = ", ".join(columns)
+    where = " AND ".join(conditions)
+    # vin breaks ties, so rows with equal sort values always come back in the same order.
+    return f"SELECT {names} FROM vehicle WHERE {where} ORDER BY {order_by}, vin LIMIT :limit OFFSET :offset"
 
 
 INSERT_VEHICLE = _insert_sql(COLUMNS)
@@ -81,9 +109,17 @@ def _to_vehicle(row: sqlite3.Row) -> Vehicle:
 # --- Operations -----------------------------------------------------------------------
 
 
-def list_vehicles(conn: sqlite3.Connection) -> list[Vehicle]:
-    """Return all vehicles ordered by VIN."""
-    rows = conn.execute("SELECT * FROM vehicle ORDER BY vin").fetchall()
+def list_vehicles(conn: sqlite3.Connection, query: VehicleQuery) -> list[Vehicle]:
+    """Return vehicles matching the query filters, sorted and paginated."""
+    params = query.model_dump()
+    if query.limit is None:
+        params["limit"] = -1  # SQLite reads LIMIT -1 as "no limit"
+
+    column = SORT_COLUMNS[query.sort]
+    direction = "DESC" if query.order == "desc" else "ASC"
+    sql = _list_sql(COLUMNS, order_by=f"{column} {direction}")
+
+    rows = conn.execute(sql, params).fetchall()
     return [_to_vehicle(row) for row in rows]
 
 

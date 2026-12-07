@@ -196,6 +196,113 @@ def test_price_is_returned_with_two_decimals(client, price, stored):
     assert client.get(f"/vehicle/{VIN}").json()["purchase_price"] == stored
 
 
+# --- Listing: filters, sorting, pagination --------------------------------------------
+
+A1, B2, C3 = vin("A1"), vin("B2"), vin("C3")
+
+
+@pytest.fixture
+def fleet(client):
+    """Three vehicles that differ in every filter and sort field."""
+    add(client, vin=A1, manufacturer_name="Honda", model_name="Civic", fuel_type="gasoline", model_year=2020, purchase_price="900.00")
+    add(client, vin=B2, manufacturer_name="Ford", model_name="F150", fuel_type="diesel", model_year=2024, purchase_price="10000.00")
+    add(client, vin=C3, manufacturer_name="honda", model_name="Accord", fuel_type="gasoline", model_year=2022, purchase_price="5000.50")
+    return client
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("manufacturer_name=HONDA", [A1, C3]),
+    ("manufacturer_name=%20honda%20", [A1, C3]),
+    ("model_name=accord", [C3]),
+    ("fuel_type=Diesel", [B2]),
+    ("model_year=2020", [A1]),
+    ("fuel_type=gasoline&model_year=2022", [C3]),
+])
+def test_filters(fleet, query, expected):
+    assert vins(fleet.get(f"/vehicle?{query}")) == expected
+
+
+def test_sort_by_price_is_numeric(fleet):
+    assert vins(fleet.get("/vehicle?sort=purchase_price")) == [A1, C3, B2]
+    assert vins(fleet.get("/vehicle?sort=purchase_price&order=desc")) == [B2, C3, A1]
+
+
+def test_pagination(fleet):
+    assert vins(fleet.get("/vehicle?limit=2")) == [A1, B2]
+    assert vins(fleet.get("/vehicle?limit=2&offset=2")) == [C3]
+
+
+@pytest.mark.parametrize("query", [
+    "sort=color",
+    "order=up",
+    "limit=0",
+    "limit=1001",
+    "offset=-1",
+    "offset=99999999999999999999",
+    "model_year=99999999999999999999",
+    "fuel_type=",
+    "make=Honda",
+])
+def test_invalid_list_query_returns_422(client, query):
+    response = client.get(f"/vehicle?{query}")
+    assert response.status_code == 422
+    assert "errors" in response.json()
+
+
+# --- Batch ----------------------------------------------------------------------------
+
+
+def statuses(response):
+    """Return the per-item statuses from a batch response."""
+    assert response.status_code == 207, response.text
+    return [r["status"] for r in response.json()["results"]]
+
+
+def test_batch_create(client):
+    add(client)
+    response = client.post("/vehicle/batch", json=[
+        {**VEHICLE, "vin": A1},
+        {**VEHICLE, "vin": VIN.lower()},
+        {**VEHICLE, "vin": B2, "horse_power": "x"},
+    ])
+    assert statuses(response) == [201, 422, 422]
+    results = response.json()["results"]
+    assert results[0]["vehicle"] == {**VEHICLE, "vin": A1}
+    assert results[2]["errors"] == ["horse_power: Input should be a valid integer"]
+    assert vins(client.get("/vehicle")) == [VIN, A1]
+
+
+def test_batch_update(client):
+    add(client)
+    response = client.put("/vehicle/batch", json=[
+        {**VEHICLE, "horse_power": 300},
+        {**VEHICLE, "vin": A1},
+        {**VEHICLE, "model_year": 1885},
+    ])
+    assert statuses(response) == [200, 404, 422]
+    assert response.json()["results"][0]["vehicle"]["horse_power"] == 300
+    assert client.get(f"/vehicle/{VIN}").json()["horse_power"] == 300
+    assert vins(client.get("/vehicle")) == [VIN]
+
+
+def test_batch_delete(client):
+    add(client)
+    add(client, vin=A1)
+    response = client.request("DELETE", "/vehicle/batch", json=[VIN.lower(), B2])
+    assert statuses(response) == [204, 404]
+    assert vins(client.get("/vehicle")) == [A1]
+
+
+@pytest.mark.parametrize("method, body, status", [
+    ("POST", [VIN] * 100, 207),
+    ("POST", [VIN] * 101, 413),
+    ("POST", VIN, 400),       # not a list
+    ("DELETE", [5], 422),     # not a list of VIN strings
+])
+def test_batch_body_limits(client, method, body, status):
+    assert client.request(method, "/vehicle/batch", json=body).status_code == status
+
+
 # --- Errors, concurrency, health ------------------------------------------------------
 
 

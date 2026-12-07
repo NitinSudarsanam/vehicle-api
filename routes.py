@@ -1,13 +1,15 @@
 import sqlite3
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 
 import services
 from database import get_db
-from models import Vehicle
+from models import Vehicle, VehicleQuery
 
 router = APIRouter()
 
@@ -76,13 +78,85 @@ async def server_error_handler(request: Request, exc: Exception) -> JSONResponse
     return JSONResponse(status_code=500, content={"errors": ["Internal server error"]})
 
 
+# --- Batch endpoints ------------------------------------------------------------------
+# Each item succeeds or fails on its own; the response lists one result per item.
+# Declared before /vehicle/{vin} so that "batch" is never read as a VIN.
+
+MAX_BATCH_SIZE = 100
+
+
+@router.post("/vehicle/batch", status_code=207)
+def create_vehicles(
+    items: list[Any],
+    db: sqlite3.Connection = Depends(get_db),
+) -> dict:
+    """Create several vehicles."""
+    return _run_batch(db, items, _create_one)
+
+
+@router.put("/vehicle/batch", status_code=207)
+def update_vehicles(
+    items: list[Any],
+    db: sqlite3.Connection = Depends(get_db),
+) -> dict:
+    """Replace several vehicles, each matched by the VIN in its body."""
+    return _run_batch(db, items, _update_one)
+
+
+@router.delete("/vehicle/batch", status_code=207)
+def delete_vehicles(
+    vins: list[str],
+    db: sqlite3.Connection = Depends(get_db),
+) -> dict:
+    """Delete several vehicles by VIN."""
+    return _run_batch(db, vins, _delete_one)
+
+
+def _run_batch(db: sqlite3.Connection, items: list, apply_one) -> dict:
+    """Apply apply_one to every item and collect each item's status and result."""
+    if len(items) > MAX_BATCH_SIZE:
+        raise HTTPException(status_code=413, detail=f"Batch exceeds {MAX_BATCH_SIZE} items")
+    results = []
+    for item in items:
+        try:
+            results.append(apply_one(db, item))
+        except ValidationError as exc:
+            results.append({"status": 422, "errors": _messages(exc.errors())})
+        except services.ServiceError as exc:
+            results.append({"status": STATUS[type(exc)], "errors": [str(exc)]})
+    return {"results": results}
+
+
+def _create_one(db: sqlite3.Connection, item: Any) -> dict:
+    """Validate and create one vehicle."""
+    vehicle = Vehicle.model_validate(item)
+    stored = services.create_vehicle(db, vehicle)
+    return {"status": 201, "vehicle": stored.model_dump(mode="json")}
+
+
+def _update_one(db: sqlite3.Connection, item: Any) -> dict:
+    """Validate and replace one vehicle."""
+    vehicle = Vehicle.model_validate(item)
+    stored = services.update_vehicle(db, vehicle.vin, vehicle)
+    return {"status": 200, "vehicle": stored.model_dump(mode="json")}
+
+
+def _delete_one(db: sqlite3.Connection, vin: str) -> dict:
+    """Delete one vehicle."""
+    services.delete_vehicle(db, vin)
+    return {"status": 204}
+
+
 # --- Vehicle endpoints ----------------------------------------------------------------
 
 
 @router.get("/vehicle")
-def list_vehicles(db: sqlite3.Connection = Depends(get_db)) -> list[Vehicle]:
-    """List all vehicles."""
-    return services.list_vehicles(db)
+def list_vehicles(
+    query: Annotated[VehicleQuery, Query()],
+    db: sqlite3.Connection = Depends(get_db),
+) -> list[Vehicle]:
+    """List vehicles, with optional filters, sorting and pagination."""
+    return services.list_vehicles(db, query)
 
 
 @router.post("/vehicle", status_code=201)

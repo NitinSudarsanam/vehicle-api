@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,4 +17,19 @@ class Vehicle(BaseModel):
     model_year: int = Field(strict=True, ge=1886, le=2100)
     purchase_price: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
     fuel_type: str = Field(min_length=1, max_length=50)
+
+
+class VehicleQuery(BaseModel):
+    """Filter, sort and pagination options for listing vehicles."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    manufacturer_name: str | None = Field(default=None, min_length=1)
+    model_name: str | None = Field(default=None, min_length=1)
+    model_year: int | None = Field(default=None, ge=1886, le=2100)
+    fuel_type: str | None = Field(default=None, min_length=1)
+    sort: Literal["vin", "manufacturer_name", "model_year", "horse_power", "purchase_price"] = "vin"
+    order: Literal["asc", "desc"] = "asc"
+    limit: int | None = Field(default=None, ge=1, le=1000)
+    offset: int = Field(default=0, ge=0, lt=2**63)  # SQLite integers are 64-bit
 
