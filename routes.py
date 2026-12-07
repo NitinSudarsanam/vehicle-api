@@ -6,6 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException
+from starlette.routing import Match
 
 import services
 from auth import current_client, require_writer
@@ -59,6 +60,16 @@ def _is_whole_body_error(error: dict) -> bool:
     return location == ("body",)  # JSON, but not an object, e.g. [] or null
 
 
+def _allowed_methods(request: Request) -> str:
+    """Return every method our routes support for the request's path, e.g. "DELETE, GET, PUT"."""
+    methods = set()
+    for route in router.routes:
+        match, _ = route.matches(request.scope)
+        if match == Match.PARTIAL:  # the path matches but the method does not
+            methods.update(route.methods)
+    return ", ".join(sorted(methods))
+
+
 async def service_error_handler(request: Request, exc: services.ServiceError) -> JSONResponse:
     """Map service errors to HTTP responses."""
     return JSONResponse(status_code=STATUS[type(exc)], content={"errors": [str(exc)]})
@@ -75,7 +86,11 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 async def http_error_handler(request: Request, exc: HTTPException) -> JSONResponse:
     """Return framework errors such as unknown routes in the standard format."""
-    return JSONResponse(status_code=exc.status_code, content={"errors": [exc.detail]}, headers=exc.headers)
+    headers = exc.headers
+    if exc.status_code == 405:
+        # Starlette lists only the first matching route's methods; list all of them.
+        headers = {"Allow": _allowed_methods(request)}
+    return JSONResponse(status_code=exc.status_code, content={"errors": [exc.detail]}, headers=headers)
 
 
 async def server_error_handler(request: Request, exc: Exception) -> JSONResponse:

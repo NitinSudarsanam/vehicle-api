@@ -88,7 +88,12 @@ def test_update_replaces_all_fields(client):
     assert client.get(f"/vehicle/{VIN}").json() == updated
 
 
-@pytest.mark.parametrize("url_vin", [vin("XYZ789")])
+# Same as vin("KBC123"), but the first letter is the Kelvin sign (U+212A), not K.
+# Python lowercases it to "k"; SQLite does not, so it must not match.
+KELVIN_VIN = "\u212aBC12300000000000"
+
+
+@pytest.mark.parametrize("url_vin", [vin("XYZ789"), KELVIN_VIN])
 def test_update_rejects_vin_mismatch(client, url_vin):
     add(client, vin=vin("KBC123"))
     response = client.put(f"/vehicle/{url_vin}", json={**VEHICLE, "vin": vin("KBC123"), "horse_power": 999})
@@ -375,6 +380,7 @@ def test_framework_errors_use_standard_format(client):
 
     response = client.patch(f"/vehicle/{VIN}", json=VEHICLE)
     assert (response.status_code, response.json()) == (405, {"errors": ["Method Not Allowed"]})
+    assert response.headers["Allow"] == "DELETE, GET, PUT"
 
 
 def test_health_reports_database_failure(tmp_path, monkeypatch):

@@ -106,6 +106,14 @@ def _to_vehicle(row: sqlite3.Row) -> Vehicle:
     return Vehicle(**data)
 
 
+def _same_vin(url_vin: str, body_vin: str) -> bool:
+    """Compare two VINs ignoring case, the way SQLite's COLLATE NOCASE does."""
+    if not url_vin.isascii():
+        # Valid VINs are ASCII.
+        return False
+    return url_vin.lower() == body_vin.lower()
+
+
 # --- Operations -----------------------------------------------------------------------
 
 
@@ -140,17 +148,21 @@ def create_vehicle(conn: sqlite3.Connection, vehicle: Vehicle) -> Vehicle:
         if not is_duplicate:
             raise  # some other constraint failed: a real bug, let it become a 500
         raise VehicleConflict(f"Vehicle {vehicle.vin} already exists") from None
+    # Read back before committing: until the commit, this connection holds SQLite's
+    # write lock, so no other request can change or delete the row in between.
+    stored = get_vehicle(conn, vehicle.vin)
     conn.commit()
-    return get_vehicle(conn, vehicle.vin)
+    return stored
 
 
 def update_vehicle(conn: sqlite3.Connection, vin: str, vehicle: Vehicle) -> Vehicle:
     """Replace all fields of an existing vehicle and return the stored record."""
-    if vehicle.vin.lower() != vin.lower():
+    if not _same_vin(vin, vehicle.vin):
         raise VehicleConflict(f"VIN {vehicle.vin} in body does not match VIN {vin} in URL")
     conn.execute(UPDATE_VEHICLE, _to_params(vehicle))
+    stored = get_vehicle(conn, vin)  # raises VehicleNotFound if no row matched
     conn.commit()
-    return get_vehicle(conn, vin)  # raises VehicleNotFound if no row matched
+    return stored
 
 
 def delete_vehicle(conn: sqlite3.Connection, vin: str) -> None:
