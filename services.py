@@ -1,0 +1,125 @@
+import sqlite3
+from decimal import Decimal
+
+from models import Vehicle
+
+
+# --- Errors ---------------------------------------------------------------------------
+
+
+class ServiceError(Exception):
+    """Base class for service errors."""
+
+
+class VehicleNotFound(ServiceError):
+    """Vehicle with the given VIN does not exist."""
+
+
+class VehicleConflict(ServiceError):
+    """Vehicle data conflicts with stored data or the request URL."""
+
+
+# --- SQL ------------------------------------------------------------------------------
+# Only the fixed names below are formatted into SQL; every value is passed
+# separately as a named parameter (:column).
+
+COLUMNS = (
+    "vin", "manufacturer_name", "description", "horse_power",
+    "model_name", "model_year", "purchase_price_cents", "fuel_type",
+)
+
+
+def _insert_sql(columns: tuple[str, ...]) -> str:
+    """Build an INSERT with one named parameter per column."""
+    names = ", ".join(columns)
+    params = ", ".join(f":{c}" for c in columns)
+    return f"INSERT INTO vehicle ({names}) VALUES ({params})"
+
+
+def _select_sql(columns: tuple[str, ...], key: str) -> str:
+    """Build a SELECT of every column for the row matching key."""
+    names = ", ".join(columns)
+    return f"SELECT {names} FROM vehicle WHERE {key} = :{key}"
+
+
+def _update_sql(columns: tuple[str, ...], key: str) -> str:
+    """Build an UPDATE that sets every column except key, matching rows on key."""
+    assignments = ", ".join(f"{c} = :{c}" for c in columns if c != key)
+    return f"UPDATE vehicle SET {assignments} WHERE {key} = :{key}"
+
+
+def _delete_sql(key: str) -> str:
+    """Build a DELETE for the row matching key."""
+    return f"DELETE FROM vehicle WHERE {key} = :{key}"
+
+
+INSERT_VEHICLE = _insert_sql(COLUMNS)
+SELECT_VEHICLE = _select_sql(COLUMNS, key="vin")
+UPDATE_VEHICLE = _update_sql(COLUMNS, key="vin")
+DELETE_VEHICLE = _delete_sql(key="vin")
+
+
+# --- Helpers --------------------------------------------------------------------------
+
+
+def _to_params(vehicle: Vehicle) -> dict:
+    """Convert a vehicle to query parameters, with the price in cents."""
+    params = vehicle.model_dump()
+    price = params.pop("purchase_price")  # Decimal("23950.10")
+    params["purchase_price_cents"] = int(price * 100)  # 2395010
+    return params
+
+
+def _to_vehicle(row: sqlite3.Row) -> Vehicle:
+    """Convert a database row to a vehicle, with the price in currency units."""
+    data = dict(row)
+    cents = data.pop("purchase_price_cents")  # 2395010
+    data["purchase_price"] = Decimal(cents).scaleb(-2)  # Decimal("23950.10"), always 2 decimals
+    return Vehicle(**data)
+
+
+# --- Operations -----------------------------------------------------------------------
+
+
+def list_vehicles(conn: sqlite3.Connection) -> list[Vehicle]:
+    """Return all vehicles ordered by VIN."""
+    rows = conn.execute("SELECT * FROM vehicle ORDER BY vin").fetchall()
+    return [_to_vehicle(row) for row in rows]
+
+
+def get_vehicle(conn: sqlite3.Connection, vin: str) -> Vehicle:
+    """Return one vehicle by VIN."""
+    row = conn.execute(SELECT_VEHICLE, {"vin": vin}).fetchone()
+    if row is None:
+        raise VehicleNotFound(f"Vehicle {vin} not found")
+    return _to_vehicle(row)
+
+
+def create_vehicle(conn: sqlite3.Connection, vehicle: Vehicle) -> Vehicle:
+    """Insert a vehicle and return the stored record."""
+    try:
+        conn.execute(INSERT_VEHICLE, _to_params(vehicle))
+    except sqlite3.IntegrityError as error:
+        is_duplicate = "UNIQUE" in str(error)
+        if not is_duplicate:
+            raise  # some other constraint failed: a real bug, let it become a 500
+        raise VehicleConflict(f"Vehicle {vehicle.vin} already exists") from None
+    conn.commit()
+    return get_vehicle(conn, vehicle.vin)
+
+
+def update_vehicle(conn: sqlite3.Connection, vin: str, vehicle: Vehicle) -> Vehicle:
+    """Replace all fields of an existing vehicle and return the stored record."""
+    if vehicle.vin.lower() != vin.lower():
+        raise VehicleConflict(f"VIN {vehicle.vin} in body does not match VIN {vin} in URL")
+    conn.execute(UPDATE_VEHICLE, _to_params(vehicle))
+    conn.commit()
+    return get_vehicle(conn, vin)  # raises VehicleNotFound if no row matched
+
+
+def delete_vehicle(conn: sqlite3.Connection, vin: str) -> None:
+    """Delete a vehicle by VIN."""
+    cursor = conn.execute(DELETE_VEHICLE, {"vin": vin})
+    if cursor.rowcount == 0:
+        raise VehicleNotFound(f"Vehicle {vin} not found")
+    conn.commit()
