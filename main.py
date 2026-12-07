@@ -7,16 +7,18 @@ from starlette.exceptions import HTTPException
 import routes
 import services
 from database import init_db
+from rate_limit import rate_limit
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Create the database table on startup."""
+    """Create the database tables on startup."""
     init_db()
     yield
 
 
 app = FastAPI(title="Vehicle API", lifespan=lifespan)
+app.middleware("http")(rate_limit)
 app.include_router(routes.router)
 app.add_exception_handler(RequestValidationError, routes.validation_error_handler)
 app.add_exception_handler(services.ServiceError, routes.service_error_handler)

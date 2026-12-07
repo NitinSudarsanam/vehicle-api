@@ -33,3 +33,9 @@ class VehicleQuery(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=1000)
     offset: int = Field(default=0, ge=0, lt=2**63)  # SQLite integers are 64-bit
 
+
+class Client(BaseModel):
+    """Caller identified by an API key."""
+
+    name: str
+    role: Literal["reader", "writer"]

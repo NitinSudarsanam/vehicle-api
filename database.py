@@ -13,7 +13,13 @@ CREATE TABLE IF NOT EXISTS vehicle (
     model_year           INTEGER NOT NULL,
     purchase_price_cents INTEGER NOT NULL,
     fuel_type            TEXT    NOT NULL
-)
+);
+
+CREATE TABLE IF NOT EXISTS api_key (
+    key_hash TEXT PRIMARY KEY NOT NULL,
+    name     TEXT NOT NULL,
+    role     TEXT NOT NULL CHECK (role IN ('reader', 'writer'))
+);
 """
 
 
@@ -30,7 +36,7 @@ def get_db():
 
 
 def init_db() -> None:
-    """Create the vehicle table if missing."""
+    """Create the tables if missing."""
     conn = sqlite3.connect(DB_PATH)
-    conn.execute(SCHEMA)
+    conn.executescript(SCHEMA)
     conn.close()

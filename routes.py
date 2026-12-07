@@ -8,10 +8,15 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 
 import services
+from auth import current_client, require_writer
 from database import get_db
-from models import Vehicle, VehicleQuery
+from models import Client, Vehicle, VehicleQuery
 
 router = APIRouter()
+
+# Every vehicle endpoint takes a `client` parameter that enforces access:
+# Depends(current_client) accepts any valid API key (reads), and
+# Depends(require_writer) accepts only writer keys (writes).
 
 
 # --- Error handling -------------------------------------------------------------------
@@ -89,6 +94,7 @@ MAX_BATCH_SIZE = 100
 def create_vehicles(
     items: list[Any],
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> dict:
     """Create several vehicles."""
     return _run_batch(db, items, _create_one)
@@ -98,6 +104,7 @@ def create_vehicles(
 def update_vehicles(
     items: list[Any],
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> dict:
     """Replace several vehicles, each matched by the VIN in its body."""
     return _run_batch(db, items, _update_one)
@@ -107,6 +114,7 @@ def update_vehicles(
 def delete_vehicles(
     vins: list[str],
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> dict:
     """Delete several vehicles by VIN."""
     return _run_batch(db, vins, _delete_one)
@@ -154,6 +162,7 @@ def _delete_one(db: sqlite3.Connection, vin: str) -> dict:
 def list_vehicles(
     query: Annotated[VehicleQuery, Query()],
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(current_client),
 ) -> list[Vehicle]:
     """List vehicles, with optional filters, sorting and pagination."""
     return services.list_vehicles(db, query)
@@ -163,6 +172,7 @@ def list_vehicles(
 def create_vehicle(
     vehicle: Vehicle,
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> Vehicle:
     """Create a vehicle."""
     return services.create_vehicle(db, vehicle)
@@ -172,6 +182,7 @@ def create_vehicle(
 def get_vehicle(
     vin: str,
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(current_client),
 ) -> Vehicle:
     """Get a vehicle by VIN."""
     return services.get_vehicle(db, vin)
@@ -182,6 +193,7 @@ def update_vehicle(
     vin: str,
     vehicle: Vehicle,
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> Vehicle:
     """Replace a vehicle by VIN."""
     return services.update_vehicle(db, vin, vehicle)
@@ -191,7 +203,18 @@ def update_vehicle(
 def delete_vehicle(
     vin: str,
     db: sqlite3.Connection = Depends(get_db),
+    client: Client = Depends(require_writer),
 ) -> Response:
     """Delete a vehicle by VIN."""
     services.delete_vehicle(db, vin)
     return Response(status_code=204)
+
+
+# --- Health ---------------------------------------------------------------------------
+
+
+@router.get("/health")
+def health(db: sqlite3.Connection = Depends(get_db)) -> dict:
+    """Report service and database status."""
+    db.execute("SELECT 1 FROM vehicle LIMIT 1")
+    return {"status": "ok"}

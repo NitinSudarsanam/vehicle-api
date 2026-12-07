@@ -1,9 +1,12 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
 
+import auth
 import database
+import rate_limit
 from main import app
 
 
@@ -26,11 +29,23 @@ VEHICLE = {
 }
 
 
+def make_key(role):
+    """Create an API key with the given role and return its Authorization header."""
+    conn = sqlite3.connect(database.DB_PATH)
+    try:
+        key = auth.create_key(conn, name=f"test {role}", role=role)
+    finally:
+        conn.close()
+    return {"Authorization": f"Bearer {key}"}
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    """Test client backed by a fresh database file."""
+    """Test client backed by a fresh database file, sending a writer key."""
     monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "test.db"))
+    rate_limit._requests.clear()
     with TestClient(app) as client:
+        client.headers.update(make_key("writer"))
         yield client
 
 
@@ -303,6 +318,54 @@ def test_batch_body_limits(client, method, body, status):
     assert client.request(method, "/vehicle/batch", json=body).status_code == status
 
 
+# --- Authentication and authorization -------------------------------------------------
+
+READ_REQUESTS = [
+    ("GET", "/vehicle", None),
+    ("GET", f"/vehicle/{VIN}", None),
+]
+WRITE_REQUESTS = [
+    ("POST", "/vehicle", {**VEHICLE, "vin": A1}),
+    ("PUT", f"/vehicle/{VIN}", {**VEHICLE, "horse_power": 999}),
+    ("DELETE", f"/vehicle/{VIN}", None),
+    ("POST", "/vehicle/batch", [{**VEHICLE, "vin": A1}]),
+    ("PUT", "/vehicle/batch", [{**VEHICLE, "horse_power": 999}]),
+    ("DELETE", "/vehicle/batch", [VIN]),
+]
+
+
+def assert_unchanged(client):
+    """Assert the only stored vehicle is the original VEHICLE."""
+    assert client.get("/vehicle").json() == [VEHICLE]
+
+
+@pytest.mark.parametrize("method, url, body", READ_REQUESTS + WRITE_REQUESTS)
+@pytest.mark.parametrize("authorization, message", [
+    ("", "API key required"),
+    ("Bearer wrong-key", "Invalid API key"),
+])
+def test_request_without_valid_key_returns_401(client, method, url, body, authorization, message):
+    add(client)
+    response = client.request(method, url, json=body, headers={"Authorization": authorization})
+    assert (response.status_code, response.json()) == (401, {"errors": [message]})
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert_unchanged(client)
+
+
+@pytest.mark.parametrize("method, url, body", WRITE_REQUESTS)
+def test_reader_cannot_write(client, method, url, body):
+    add(client)
+    response = client.request(method, url, json=body, headers=make_key("reader"))
+    assert (response.status_code, response.json()) == (403, {"errors": ["Write access required"]})
+    assert_unchanged(client)
+
+
+@pytest.mark.parametrize("method, url, body", READ_REQUESTS)
+def test_reader_can_read(client, method, url, body):
+    add(client)
+    assert client.request(method, url, json=body, headers=make_key("reader")).status_code == 200
+
+
 # --- Errors, concurrency, health ------------------------------------------------------
 
 
@@ -314,6 +377,17 @@ def test_framework_errors_use_standard_format(client):
     assert (response.status_code, response.json()) == (405, {"errors": ["Method Not Allowed"]})
 
 
+def test_health_reports_database_failure(tmp_path, monkeypatch):
+    db_file = tmp_path / "test.db"
+    monkeypatch.setattr(database, "DB_PATH", str(db_file))
+    with TestClient(app, raise_server_exceptions=False) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+
+        db_file.write_bytes(b"not a database" * 100)
+        response = client.get("/health")
+    assert (response.status_code, response.json()) == (500, {"errors": ["Internal server error"]})
+
+
 def test_concurrent_requests_do_not_fail(client):
     with ThreadPoolExecutor(max_workers=10) as pool:
         statuses = list(pool.map(lambda _: client.post("/vehicle", json=VEHICLE).status_code, range(20)))
@@ -322,3 +396,16 @@ def test_concurrent_requests_do_not_fail(client):
     with ThreadPoolExecutor(max_workers=10) as pool:
         statuses = list(pool.map(lambda _: client.put(f"/vehicle/{VIN}", json=VEHICLE).status_code, range(20)))
     assert statuses == [200] * 20
+
+
+# --- Rate limiting ---------------------------------------------------------------------
+
+
+def test_rate_limit(client, monkeypatch):
+    monkeypatch.setattr(rate_limit, "LIMIT", 3)
+    assert [client.get("/vehicle").status_code for _ in range(3)] == [200, 200, 200]
+
+    response = client.get("/vehicle")
+    assert (response.status_code, response.json()) == (429, {"errors": ["Rate limit exceeded"]})
+    assert response.headers["Retry-After"] == "60"  # the first request leaves the window in 60 s
+    assert client.get("/health").status_code == 200  # exempt
